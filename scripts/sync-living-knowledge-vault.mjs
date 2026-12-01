@@ -3,14 +3,14 @@
 // SHA-256-sealed deep knowledge vault shared by Gemini (Context Caching +
 // read-only Runtime Skills) and local "Solo motor" mode.
 //
-// Strictly READ-ONLY over the theoretical framework repository at committed HEAD
-// (so uncommitted WIP edits in parallel sessions never leak or cause drift).
+// Read-only over the framework. In pinned mode all sources come from one commit.
 // Also synchronizes src/language/frameworkSummary.generated.js and
 // src/language/moduleInventory.generated.js so all runtime knowledge surfaces
 // stay atomically aligned.
 //
 // Usage:
 //   node scripts/sync-living-knowledge-vault.mjs [--framework=<path>] [--check]
+//        [--ref=<ref-or-sha>] [--expected-sha=<sha40>] [--strict]
 //   npm run sync:knowledge-vault
 //   npm run verify:knowledge-vault
 
@@ -30,29 +30,27 @@ const args = Object.fromEntries(
   })
 );
 const CHECK_MODE = args.check === 'true';
+const STRICT = args.strict === 'true';
+const PINNED = STRICT || args.ref !== undefined || args['expected-sha'] !== undefined;
+const MAIN = 'refs/heads/main';
 
 const sha256 = (data) => crypto.createHash('sha256').update(data).digest('hex');
 
 function resolveFrameworkRoot() {
+  const hasFramework = (dir) => fs.existsSync(path.join(
+    dir, PINNED ? 'rigid-identity-framework' : 'rigid-identity-framework/registry/theorems.jsonl'
+  ));
   if (args.framework) {
     const candidate = path.resolve(args.framework);
-    if (fs.existsSync(path.join(candidate, 'rigid-identity-framework', 'registry', 'theorems.jsonl'))) {
-      return candidate;
-    }
-    if (fs.existsSync(path.join(candidate, 'registry', 'theorems.jsonl'))) {
-      return path.dirname(candidate);
-    }
+    if (hasFramework(candidate)) return candidate;
+    const parent = path.dirname(candidate);
+    return path.basename(candidate) === 'rigid-identity-framework' && hasFramework(parent) ? parent : null;
   }
   const candidates = [
     path.resolve(ROOT, '..', 'qicn-framework-ordenado'),
     path.resolve(ROOT, '..', 'QICN-FRAMEWORK')
   ];
-  for (const dir of candidates) {
-    if (fs.existsSync(path.join(dir, 'rigid-identity-framework', 'registry', 'theorems.jsonl'))) {
-      return dir;
-    }
-  }
-  return null;
+  return candidates.find(hasFramework) ?? null;
 }
 
 function runSubscript(scriptRelPath, extraArgs = []) {
@@ -74,32 +72,48 @@ function gitIn(cwd, gitArgs) {
       cwd,
       encoding: 'utf8',
       maxBuffer: 32 * 1024 * 1024,
-      windowsHide: true
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe']
     });
   } catch {
     return null;
   }
 }
 
-function readCommittedFile(fwRoot, relPath) {
+function resolveFrameworkCommit(fwRoot) {
+  const resolve = (ref) => gitIn(fwRoot, ['rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`])?.trim();
+  const ref = args.ref ?? (STRICT ? MAIN : 'HEAD');
+  const commit = resolve(ref);
+  const expected = args['expected-sha'];
+  if (PINNED && !/^[0-9a-f]{40}$/.test(commit)) throw new Error(`BLOCKED_FRAMEWORK_REF: ${ref}`);
+  if ((expected !== undefined && expected !== commit) || (STRICT && commit !== resolve(MAIN))) {
+    throw new Error(`BLOCKED_FRAMEWORK_SHA_MISMATCH: resolved=${commit} expected=${expected ?? MAIN}`);
+  }
+  return commit ?? null;
+}
+
+function readCommittedFile(fwRoot, commit, relPath) {
   const normalized = relPath.replace(/\\/g, '/');
-  const fromGit = gitIn(fwRoot, ['show', `HEAD:${normalized}`]);
+  const fromGit = commit && gitIn(fwRoot, ['show', `${commit}:${normalized}`]);
   if (fromGit !== null) return fromGit;
+  if (PINNED) throw new Error(`BLOCKED_FRAMEWORK_COMMITTED_SOURCE_MISSING: ${normalized} @ ${commit}`);
   const abs = path.join(fwRoot, normalized);
   if (fs.existsSync(abs)) return fs.readFileSync(abs, 'utf8');
   return null;
 }
 
-function listCommittedFiles(fwRoot, relDir, ext) {
+function listCommittedFiles(fwRoot, commit, relDir, ext) {
   const normalized = relDir.replace(/\\/g, '/');
-  const out = gitIn(fwRoot, ['ls-tree', '-r', '--name-only', 'HEAD', normalized]);
+  const out = commit && gitIn(fwRoot, ['ls-tree', '-r', '--name-only', commit, '--', normalized]);
   if (out !== null) {
-    return out
+    const files = out
       .split(/\r?\n/)
       .map((l) => l.trim())
       .filter((l) => l && (!ext || l.endsWith(ext)))
       .sort();
+    if (files.length > 0 || !PINNED) return files;
   }
+  if (PINNED) throw new Error(`BLOCKED_FRAMEWORK_COMMITTED_SOURCE_MISSING: ${normalized} @ ${commit}`);
   const absDir = path.join(fwRoot, normalized);
   if (!fs.existsSync(absDir)) return [];
   const results = [];
@@ -243,10 +257,11 @@ function verifyExistingVaultIntegrityOnly() {
   return parsed;
 }
 
-async function buildLivingVaultObject(fwRoot) {
-  const head = (gitIn(fwRoot, ['rev-parse', '--short=12', 'HEAD']) || 'unknown').trim();
-  const theoremsRaw = readCommittedFile(fwRoot, 'rigid-identity-framework/registry/theorems.jsonl');
-  const macrosRaw = readCommittedFile(fwRoot, 'rigid-identity-framework/registry/macros.jsonl');
+async function buildLivingVaultObject(fwRoot, commit) {
+  const readSource = (rel) => readCommittedFile(fwRoot, commit, rel);
+  const head = commit?.slice(0, 12) ?? 'unknown';
+  const theoremsRaw = readSource('rigid-identity-framework/registry/theorems.jsonl');
+  const macrosRaw = readSource('rigid-identity-framework/registry/macros.jsonl');
   if (!theoremsRaw) throw new Error('Could not read committed rigid-identity-framework/registry/theorems.jsonl');
 
   const theoremRows = theoremsRaw
@@ -259,18 +274,18 @@ async function buildLivingVaultObject(fwRoot) {
     : [];
 
   const readJson = (rel) => {
-    const raw = readCommittedFile(fwRoot, rel);
+    const raw = readSource(rel);
     if (!raw) return null;
     try { return JSON.parse(raw); } catch { return null; }
   };
 
   const governance = {
-    canonSourceOfTruth: (readCommittedFile(fwRoot, 'docs/CANON_SOURCE_OF_TRUTH.md') || '').trim(),
-    canonManifest: (readCommittedFile(fwRoot, 'docs/CANON_MANIFEST.md') || '').trim(),
-    claimRegistryDoc: (readCommittedFile(fwRoot, 'docs/CLAIM_REGISTRY.md') || '').trim(),
-    layerBoundariesDoc: (readCommittedFile(fwRoot, 'docs/LAYER_BOUNDARIES.md') || '').trim(),
-    theorySystemInterfaceDoc: (readCommittedFile(fwRoot, 'docs/THEORY_SYSTEM_INTERFACE.md') || '').trim(),
-    glossaryCanonical: (readCommittedFile(fwRoot, 'release/GLOSSARY_CANONICAL.v1.md') || '').trim(),
+    canonSourceOfTruth: (readSource('docs/CANON_SOURCE_OF_TRUTH.md') || '').trim(),
+    canonManifest: (readSource('docs/CANON_MANIFEST.md') || '').trim(),
+    claimRegistryDoc: (readSource('docs/CLAIM_REGISTRY.md') || '').trim(),
+    layerBoundariesDoc: (readSource('docs/LAYER_BOUNDARIES.md') || '').trim(),
+    theorySystemInterfaceDoc: (readSource('docs/THEORY_SYSTEM_INTERFACE.md') || '').trim(),
+    glossaryCanonical: (readSource('release/GLOSSARY_CANONICAL.v1.md') || '').trim(),
     claimRegistry: readJson('release/claim_registry.v1.json'),
     layerBoundaries: readJson('release/layer_boundaries.v1.json'),
     systemInterfaceBoundary: readJson('release/system_interface_boundary.v1.json'),
@@ -289,7 +304,7 @@ async function buildLivingVaultObject(fwRoot) {
   }
 
   const papers = PAPERS.map(([id, name, file, role]) => {
-    const tex = readCommittedFile(fwRoot, file) || '';
+    const tex = readSource(file) || '';
     return {
       id,
       name,
@@ -326,14 +341,14 @@ async function buildLivingVaultObject(fwRoot) {
     canonical: Boolean(row.canonical)
   }));
 
-  const leanToolchain = (readCommittedFile(fwRoot, 'rigid-identity-framework/lean/lean-toolchain') || 'leanprover/lean4:v4.31.0').trim();
+  const leanToolchain = (readSource('rigid-identity-framework/lean/lean-toolchain') || 'leanprover/lean4:v4.31.0').trim();
   const leanVersionMatch = leanToolchain.match(/v(\d+\.\d+\.\d+)/);
   const leanVersion = leanVersionMatch ? leanVersionMatch[1] : '4.31.0';
-  const leanPaths = listCommittedFiles(fwRoot, 'rigid-identity-framework/lean', '.lean');
+  const leanPaths = listCommittedFiles(fwRoot, commit, 'rigid-identity-framework/lean', '.lean');
   const leanHashAccumulator = crypto.createHash('sha256');
   const leanModules = [];
   for (const relPath of leanPaths) {
-    const src = readCommittedFile(fwRoot, relPath) || '';
+    const src = readSource(relPath) || '';
     leanHashAccumulator.update(relPath);
     leanHashAccumulator.update('\0');
     leanHashAccumulator.update(src);
@@ -382,6 +397,7 @@ async function buildLivingVaultObject(fwRoot) {
     schema: 'qicn.living_knowledge_vault.v1',
     provenance: {
       frameworkHead: head,
+      frameworkCommit: commit,
       registrySha256: sha256(theoremsRaw).slice(0, 16),
       macrosSha256: sha256(macrosRaw || '').slice(0, 16),
       leanTreeSha256,
@@ -434,6 +450,13 @@ async function buildLivingVaultObject(fwRoot) {
 
 async function main() {
   const fwRoot = resolveFrameworkRoot();
+  if (!fwRoot && (PINNED || !CHECK_MODE)) {
+    throw new Error('BLOCKED_FRAMEWORK_MISSING: framework repository not found (expected sibling checkout or --framework=<path>).');
+  }
+  const commit = fwRoot && resolveFrameworkCommit(fwRoot);
+  const summaryArgs = fwRoot ? [`--framework=${path.join(fwRoot, 'rigid-identity-framework')}`] : [];
+  if (commit) summaryArgs.push(`--ref=${commit}`);
+  if (STRICT) summaryArgs.push('--strict');
 
   if (CHECK_MODE) {
     runSubscript('scripts/build-module-inventory.mjs', ['--check']);
@@ -443,15 +466,17 @@ async function main() {
         status: 'up_to_date_offline_verified',
         frameworkPresent: false,
         frameworkHead: existing.provenance.frameworkHead,
-        vaultSha256: existing.provenance.vaultSha256.slice(0, 16),
+        vaultSha256: existing.provenance.vaultSha256,
+        evidence_scope: existing.provenance.evidence_scope,
+        external_support_certified: existing.provenance.external_support_certified,
         counts: existing.provenance.counts
       }));
       return;
     }
 
-    runSubscript('scripts/build-framework-summary.mjs', ['--check', `--framework=${path.join(fwRoot, 'rigid-identity-framework')}`]);
     const existing = verifyExistingVaultIntegrityOnly();
-    const expected = await buildLivingVaultObject(fwRoot);
+    const expected = await buildLivingVaultObject(fwRoot, commit);
+    runSubscript('scripts/build-framework-summary.mjs', ['--check', ...summaryArgs]);
     if (existing.provenance.vaultSha256 !== expected.provenance.vaultSha256) {
       console.error(
         `[living-vault] knowledge/qicn_living_vault.v1.json is stale ` +
@@ -465,21 +490,18 @@ async function main() {
       status: 'up_to_date',
       frameworkPresent: true,
       frameworkHead: expected.provenance.frameworkHead,
-      vaultSha256: expected.provenance.vaultSha256.slice(0, 16),
+      frameworkCommit: commit,
+      vaultSha256: expected.provenance.vaultSha256,
+      evidence_scope: expected.provenance.evidence_scope,
+      external_support_certified: expected.provenance.external_support_certified,
       counts: expected.provenance.counts
     }));
     return;
   }
 
-  if (!fwRoot) {
-    console.error('[living-vault] Sibling framework repository not found (expected ../qicn-framework-ordenado or --framework=<path>).');
-    process.exit(1);
-  }
-
-  runSubscript('scripts/build-framework-summary.mjs', [`--framework=${path.join(fwRoot, 'rigid-identity-framework')}`]);
   runSubscript('scripts/build-module-inventory.mjs');
-
-  const vault = await buildLivingVaultObject(fwRoot);
+  const vault = await buildLivingVaultObject(fwRoot, commit);
+  runSubscript('scripts/build-framework-summary.mjs', summaryArgs);
   fs.mkdirSync(path.dirname(OUT_PATH), { recursive: true });
   const serialized = `${JSON.stringify(vault)}\n`;
   fs.writeFileSync(OUT_PATH, serialized, 'utf8');
@@ -489,7 +511,8 @@ async function main() {
     out: path.relative(ROOT, OUT_PATH),
     bytes: Buffer.byteLength(serialized, 'utf8'),
     frameworkHead: vault.provenance.frameworkHead,
-    vaultSha256: vault.provenance.vaultSha256.slice(0, 16),
+    frameworkCommit: commit,
+    vaultSha256: vault.provenance.vaultSha256,
     counts: vault.provenance.counts
   }, null, 2));
 }

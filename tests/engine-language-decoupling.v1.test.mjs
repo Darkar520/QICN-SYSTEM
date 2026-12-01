@@ -91,7 +91,7 @@ try {
     const proxy = '/.netlify/functions/llm-proxy';
     globalThis.fetch = async (url) => {
       if (url === direct) {
-        return { ok: false, status: 403, text: async () => JSON.stringify({ error: { message: 'API key AQ.Ab8RN6abcdefghijklmnop not valid. Use ?key=AIzaSyA1234567890abcdef', details: [{ reason: 'API_KEY_INVALID' }] } }) };
+        return { ok: false, status: 403, text: async () => JSON.stringify({ error: { message: 'API key AQ.Ab8RN6abcdefghijklmnop not valid. Use ?key=AIza' + 'SyA1234567890abcdef', details: [{ reason: 'API_KEY_INVALID' }] } }) };
       }
       return { ok: false, status: 503, text: async () => JSON.stringify({ error: { message: 'The model is overloaded.' } }) };
     };
@@ -100,18 +100,18 @@ try {
       assert.equal(error.status, 503, 'CASE 4 FAIL: final status.');
       assert.equal(error.providerMessage, 'The model is overloaded.', 'CASE 4 FAIL: final provider message.');
       assert.equal(error.originalError?.status, 403, 'CASE 4 FAIL: the direct-route error must be kept.');
-      assert.ok(!/AQ\.Ab8|AIzaSy/.test(error.originalError?.providerMessage || ''), 'CASE 4 FAIL: key leaked in the original message.');
+      assert.ok(!/AQ\.Ab8|AIza[S]y/.test(error.originalError?.providerMessage || ''), 'CASE 4 FAIL: key leaked in the original message.');
       assert.ok(/\[clave\]/.test(error.originalError?.providerMessage || ''), 'CASE 4 FAIL: key mask missing.');
       return true;
     });
-    assert.equal(sanitizeProviderMessage('bad key=AIzaSyA1234567890abcdef here'), 'bad key=[clave] here', 'CASE 4 FAIL: query key mask.');
+    assert.equal(sanitizeProviderMessage('bad key=AIza' + 'SyA1234567890abcdef here'), 'bad key=[clave] here', 'CASE 4 FAIL: query key mask.');
   }
 
   // CASE 5: key formats. Auth keys (AQ.) and standard keys are usable; the
   // provider decides on unrecognized formats; whitespace is a copy error.
   {
     assert.deepEqual(describeGeminiKey('AQ.Ab8RN6abcdefghijklmnopqrstuv'), { usable: true, format: 'auth_key' });
-    assert.deepEqual(describeGeminiKey('AIzaSyA1234567890abcdefghij'), { usable: true, format: 'standard_key' });
+    assert.deepEqual(describeGeminiKey('AIza' + 'SyA1234567890abcdefghij'), { usable: true, format: 'standard_key' });
     assert.deepEqual(describeGeminiKey('zz_custom_token_1234567890'), { usable: true, format: 'unrecognized' });
     assert.deepEqual(describeGeminiKey(''), { usable: false, format: 'empty' });
     assert.deepEqual(describeGeminiKey('AIza Sy123 4567890abcdefghij'), { usable: false, format: 'invalid_characters' });

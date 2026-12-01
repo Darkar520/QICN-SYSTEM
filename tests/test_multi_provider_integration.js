@@ -125,7 +125,7 @@ class MultiProviderTester {
             
             // Simular API key según el proveedor
             const apiKeys = {
-                gemini: 'AIzaSyDeG3YrMIHHNi2ALpzUaM5ch214LJk2d10', // Ya configurada
+                gemini: 'AIza-synthetic-test-key', // Fixture sintético de prueba
                 openai: 'mock-openai-key', // Mock para test
                 openrouter: 'mock-openrouter-key' // Mock para test
             };

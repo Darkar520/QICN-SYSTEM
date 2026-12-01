@@ -10,6 +10,7 @@
 // machine-extracted («proved» means a proof block exists), not curated.
 //
 // Usage: node scripts/build-framework-summary.mjs [--framework=<path>] [--check]
+//        [--ref=<ref-or-sha>] [--expected-sha=<sha40>] [--strict]
 //   --check  exit 1 if the generated file would change (framework present).
 import fs from 'node:fs';
 import path from 'node:path';
@@ -17,40 +18,57 @@ import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 
 const args = Object.fromEntries(process.argv.slice(2).map((a) => { const [k, ...r] = a.replace(/^--/, '').split('='); return [k, r.length ? r.join('=') : 'true']; }));
-const defaultFw = fs.existsSync(path.join(process.cwd(), '..', 'qicn-framework-ordenado', 'rigid-identity-framework', 'registry', 'theorems.jsonl'))
-  ? path.join(process.cwd(), '..', 'qicn-framework-ordenado', 'rigid-identity-framework')
-  : path.join(process.cwd(), '..', 'QICN-FRAMEWORK', 'rigid-identity-framework');
-const FW = path.resolve(args.framework || defaultFw);
+const strict = args.strict === 'true';
+const pinned = strict || args.ref !== undefined || args['expected-sha'] !== undefined;
+const MAIN = 'refs/heads/main';
+const frameworkExists = (dir) => fs.existsSync(pinned ? dir : path.join(dir, 'registry/theorems.jsonl'));
+const candidates = ['qicn-framework-ordenado', 'QICN-FRAMEWORK']
+  .map((name) => path.resolve('..', name, 'rigid-identity-framework'));
+const FW = args.framework ? path.resolve(args.framework) : candidates.find(frameworkExists) || candidates[0];
 const OUT = path.resolve('src/language/frameworkSummary.generated.js');
-if (!fs.existsSync(path.join(FW, 'registry/theorems.jsonl'))) {
-  console.error(`[framework-summary] framework not found at ${FW}`);
-  process.exit(args.check ? 0 : 1);
+if (!frameworkExists(FW)) {
+  console.error(`[framework-summary] BLOCKED_FRAMEWORK_MISSING: ${FW}`);
+  process.exit(args.check && !pinned ? 0 : 1);
 }
 
 const sha = (buf) => crypto.createHash('sha256').update(buf).digest('hex');
 const git = (cmd) => {
   try {
-    return execFileSync('git', cmd, { cwd: FW, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, windowsHide: true }).trim();
+    return gitBuf(cmd)?.toString('utf8').trim() ?? null;
   } catch {
     return null;
   }
 };
 const gitBuf = (cmd) => {
   try {
-    return execFileSync('git', cmd, { cwd: FW, maxBuffer: 32 * 1024 * 1024, windowsHide: true });
+    return execFileSync('git', cmd, { cwd: FW, maxBuffer: 32 * 1024 * 1024, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
   } catch {
     return null;
   }
 };
+const resolveCommit = (ref) => git(['rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`]);
+const ref = args.ref ?? (strict ? MAIN : 'HEAD');
+const commit = resolveCommit(ref);
+const expected = args['expected-sha'];
+const prefix = commit ? git(['rev-parse', '--show-prefix']) : null;
+if (pinned && (!/^[0-9a-f]{40}$/.test(commit) || prefix === null)) {
+  console.error(`[framework-summary] BLOCKED_FRAMEWORK_REF: ${ref}`);
+  process.exit(1);
+}
+if ((expected !== undefined && expected !== commit) || (strict && commit !== resolveCommit(MAIN))) {
+  console.error(`[framework-summary] BLOCKED_FRAMEWORK_SHA_MISMATCH: resolved=${commit} expected=${expected ?? MAIN}`);
+  process.exit(1);
+}
 const readCommittedBuf = (rel) => {
   const norm = rel.replace(/\\/g, '/');
-  const buf = gitBuf(['show', `HEAD:rigid-identity-framework/${norm}`]) || gitBuf(['show', `HEAD:${norm}`]);
+  const buf = commit && gitBuf(['show', `${commit}:${prefix}${norm}`]);
   if (buf) return buf;
+  if (pinned) throw new Error(`BLOCKED_FRAMEWORK_COMMITTED_SOURCE_MISSING: ${prefix}${norm} @ ${commit}`);
   return fs.readFileSync(path.join(FW, norm));
 };
 const readCommittedText = (rel) => readCommittedBuf(rel).toString('utf8');
-const head = git(['rev-parse', '--short=12', 'HEAD']);
-const dirty = (git(['status', '--porcelain', '--', 'basecore', 'paper1', 'paper2', 'paper3', 'paper4', 'paper5_operational_consciousness', 'paper6_predictions_falsation', 'paper7_operational_life_subjecthood', 'paper8_first_person_subjectivity', 'paper9_phenomenal_bridge_organization', 'paper10_external_adjudication', 'paper_bridge_operational_subjecthood', 'registry/theorems.jsonl']) || '').split('\n').filter(Boolean).map((l) => l.slice(3));
+const head = commit?.slice(0, 12) ?? null;
+const dirty = pinned ? [] : (git(['status', '--porcelain', '--', 'basecore', 'paper1', 'paper2', 'paper3', 'paper4', 'paper5_operational_consciousness', 'paper6_predictions_falsation', 'paper7_operational_life_subjecthood', 'paper8_first_person_subjectivity', 'paper9_phenomenal_bridge_organization', 'paper10_external_adjudication', 'paper_bridge_operational_subjecthood', 'registry/theorems.jsonl']) || '').split('\n').filter(Boolean).map((l) => l.slice(3));
 
 const registryBuf = readCommittedBuf('registry/theorems.jsonl');
 const rows = registryBuf.toString('utf8').split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l));
@@ -68,9 +86,10 @@ const countLeanFiles = (dir) => {
   return total;
 };
 const listCommittedLeanFiles = () => {
-  const out = git(['ls-tree', '-r', '--name-only', 'HEAD', 'lean']);
-  if (!out) return [];
-  return out.split(/\r?\n/).map((l) => l.trim()).filter((line) => line.endsWith('.lean')).sort();
+  const out = commit && git(['ls-tree', '-r', '--name-only', commit, '--', 'lean']);
+  const files = (out || '').split(/\r?\n/).filter((line) => line.endsWith('.lean')).sort();
+  if (pinned && files.length === 0) throw new Error(`BLOCKED_FRAMEWORK_COMMITTED_SOURCE_MISSING: ${prefix}lean @ ${commit}`);
+  return files;
 };
 const committedLeanFiles = listCommittedLeanFiles();
 const leanSourcesCount = committedLeanFiles.length || countLeanFiles(path.join(FW, 'lean')) || 42;
@@ -81,7 +100,7 @@ const countCommittedLeanTheorems = () => {
   if (!committedLeanFiles.length) return 367;
   let total = 0;
   for (const rel of committedLeanFiles) {
-    const raw = git(['show', `HEAD:rigid-identity-framework/${rel}`]) || git(['show', `HEAD:${rel}`]) || '';
+    const raw = readCommittedText(rel);
     const cleanSrc = raw.replace(/\/-[\s\S]*?-\//g, ' ').replace(/--[^\n]*/g, '');
     for (const line of cleanSrc.split(/\r?\n/)) {
       const t = line.trim();
@@ -261,6 +280,7 @@ const sourceHashes = Object.fromEntries(PAPERS.map(([paper, , file]) => [paper, 
 const meta = {
   schema: 'qicn.framework_summary.v1',
   frameworkHead: head,
+  frameworkCommit: commit,
   frameworkDirtyPaths: dirty,
   registrySha256: sha(registryBuf).slice(0, 16),
   registryEntries: rows.length,
@@ -284,7 +304,7 @@ export const FRAMEWORK_SUMMARY_TEXT = ${JSON.stringify(text)};
 `;
 if (args.check) {
   const current = fs.existsSync(OUT) ? fs.readFileSync(OUT, 'utf8') : '';
-  const strip = (s) => s.replace(/"frameworkDirtyPaths": \[[\s\S]*?\],?/, '');
+  const strip = (s) => s.replace(/\r\n/g, '\n').replace(/"frameworkDirtyPaths": \[[\s\S]*?\],?/, '');
   if (strip(current) !== strip(body)) { console.error('[framework-summary] generated file is stale; run node scripts/build-framework-summary.mjs'); process.exit(1); }
   console.log('[framework-summary] up to date');
   process.exit(0);

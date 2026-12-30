@@ -358,7 +358,7 @@ export function buildEvidentialProseContext({
   }
   // Question numbers are NEVER injected as runtime evidence (question: '').
   const freeCtx = buildFreeContext({ snapshot, previousMetrics, props, question: '', kaizenEffective });
-  freeCtx.numbers.packetNumbers.push(
+  const FRAMEWORK_META_NUMBERS = [
     FRAMEWORK_SUMMARY_META.registryEntries,
     FRAMEWORK_SUMMARY_META.formalMacrosCount,
     FRAMEWORK_SUMMARY_META.leanSourcesCount,
@@ -367,7 +367,7 @@ export function buildEvidentialProseContext({
     383,
     42,
     367
-  );
+  ];
 
   const b2Entries = factualContext.evidenceRegistry?.entries || [];
   const b2Records = factualContext.evidenceRegistry?.records || [];
@@ -522,10 +522,25 @@ export function buildEvidentialProseContext({
       }
     }
   }
+  const directRuntimeNumbers = new Set();
+  for (const src of [snapshot?.metrics, previousMetrics, snapshot?.config]) {
+    if (!src || typeof src !== 'object') continue;
+    for (const v of Object.values(src)) {
+      if (Number.isFinite(v)) directRuntimeNumbers.add(v);
+    }
+  }
+  for (const v of [snapshot?.tick, snapshot?.activeNodeCount, snapshot?.nodes?.length]) {
+    if (Number.isFinite(v)) directRuntimeNumbers.add(v);
+  }
+  const frameworkMetaOnlyNumbers = new Set(
+    FRAMEWORK_META_NUMBERS.filter((n) => Number.isFinite(n) && !directRuntimeNumbers.has(n))
+  );
+  freeCtx.numbers.packetNumbers.push(...FRAMEWORK_META_NUMBERS);
   freeCtx.packetText = `${freeCtx.packetText}\n${extraPacketLines.join('\n')}`;
 
   return {
     freeCtx,
+    frameworkMetaOnlyNumbers,
     props,
     ledgerSummary,
     b2Status: factualContext.evidenceRegistry.status,
@@ -557,6 +572,7 @@ const WRONG_MODULE_OP_RE = /\b(?:nodalprocessinglayer\b[^.;]{0,60}\b(?:regulariz
 const FALSE_CN3_RE = /\b(?:cn-?3)\b[^.;]{0,40}\b(?:true|cierto|verdadero|paso|supero|positivo|demostro)\b|\b(?:historical_v1|420\/180\/250)\b[^.;]{0,50}\bcn-?3\s*(?:=|:)\s*true\b/;
 const FILTERED_V5_REASONS = new Set(['open_concept_affirmed', 'absolute_denial']);
 const ELLIPTIC_METRIC_REPORT_RE = /\b(?:ahora\s+mismo|actualmente|en\s+este\s+momento|en\s+esta\s+lectura|su\s+valor(?:\s+actual)?|el\s+valor(?:\s+actual)?|se\s+situa\s+en)\b/i;
+const FRAMEWORK_COUNT_CUE_RE = /\b(?:lean|m[oó]dul\w*|teorem\w*|lem[as]?|macro\w*|entrada\w*|registro|fcr|paper\w*|archivo\w*|declaraci\w*|corpus|b[oó]veda|resumen)\b/;
 
 export function verifySentenceEvidential(text, proseCtx) {
   const base = verifySentenceFree(text, proseCtx.freeCtx);
@@ -585,6 +601,19 @@ export function verifySentenceEvidential(text, proseCtx) {
     }
     return true;
   });
+  if (
+    isEllipticMetricReport
+    && !FRAMEWORK_COUNT_CUE_RE.test(normalized)
+    && proseCtx.frameworkMetaOnlyNumbers?.size > 0
+  ) {
+    for (const num of base.numbers || []) {
+      if (num.status !== 'literal_in_packet' || num.metric) continue;
+      const numericVal = Number(String(num.token).replace(/\s+/g, '').replace(',', '.'));
+      if (Number.isFinite(numericVal) && proseCtx.frameworkMetaOnlyNumbers.has(numericVal)) {
+        reasons.push({ reason: 'number_mismatch', detail: `${num.token} (framework_meta_not_runtime_metric)` });
+      }
+    }
+  }
   const snapshot = proseCtx.snapshot;
 
   // 1. Check analytical bounds even inside OPEN_FRAME / conditionals (no escape hatch).
